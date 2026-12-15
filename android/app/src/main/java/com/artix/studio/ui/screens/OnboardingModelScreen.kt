@@ -11,7 +11,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
@@ -28,6 +30,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.artix.studio.ai.DeviceCapabilities
+import com.artix.studio.ai.ModelId
+import com.artix.studio.ai.ModelInstallState
+import com.artix.studio.ai.ModelRuntimeStatus
 import com.artix.studio.ui.DownloadFlowState
 import com.artix.studio.ui.theme.ArtixColors
 import com.artix.studio.ui.theme.GlassCard
@@ -66,18 +71,20 @@ fun ArtixLogoMark(modifier: Modifier = Modifier) {
 fun OnboardingModelScreen(
     capabilities: DeviceCapabilities,
     downloadFlow: DownloadFlowState,
+    modelStatuses: Map<ModelId, ModelRuntimeStatus>,
     onStartDownload: () -> Unit
 ) {
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(28.dp),
         contentAlignment = Alignment.Center
     ) {
         Column(
             modifier = Modifier.fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(24.dp)
+            verticalArrangement = Arrangement.spacedBy(22.dp)
         ) {
             ArtixLogoMark(modifier = Modifier.size(64.dp))
 
@@ -135,7 +142,7 @@ fun OnboardingModelScreen(
             } else {
                 GlassCard(modifier = Modifier.fillMaxWidth()) {
                     Column(
-                        modifier = Modifier.padding(20.dp),
+                        modifier = Modifier.padding(18.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Row(
@@ -183,6 +190,14 @@ fun OnboardingModelScreen(
                             )
                         }
 
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(ModelId.SMOL_VLM_256M, ModelId.QWEN3_0_6B_INT4, ModelId.TINY_SD_FP16).forEach { id ->
+                                if (id == ModelId.TINY_SD_FP16 && !capabilities.canRunLocalImageGeneration) return@forEach
+                                val st = modelStatuses[id] ?: return@forEach
+                                ModelRowStatus(st)
+                            }
+                        }
+
                         downloadFlow.errorMessage?.let { err ->
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
@@ -208,6 +223,44 @@ fun OnboardingModelScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ModelRowStatus(status: ModelRuntimeStatus) {
+    val stateColor = when (status.state) {
+        ModelInstallState.READY -> ArtixColors.EmeraldOk
+        ModelInstallState.FAILED -> ArtixColors.CrimsonErr
+        ModelInstallState.NOT_DOWNLOADED -> ArtixColors.TextMuted
+        else -> ArtixColors.GoldAccent
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = status.spec.displayName,
+                fontSize = 12.sp,
+                color = ArtixColors.TextPrimary,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = "${status.state.name} · ${formatMb(status.downloadedBytes)}/${formatMb(status.spec.totalBytes)}",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = stateColor
+            )
+        }
+        LinearProgressIndicator(
+            progress = { status.progress },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(4.dp),
+            color = stateColor,
+            trackColor = ArtixColors.Obsidian
+        )
     }
 }
 

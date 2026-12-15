@@ -1,12 +1,16 @@
 package com.artix.studio.ai
 
 import android.content.Context
+import android.os.StatFs
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -16,20 +20,21 @@ import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 enum class ModelInstallState {
-    NOT_INSTALLED,
+    NOT_DOWNLOADED,
     DOWNLOADING,
-    PAUSED,
     VERIFYING,
-    INSTALLED,
-    TESTING,
+    INSTALLING,
+    INITIALIZING,
+    RUNNING_INFERENCE_TEST,
     READY,
     FAILED
 }
 
 data class ModelRuntimeStatus(
     val spec: ModelSpec,
-    val state: ModelInstallState = ModelInstallState.NOT_INSTALLED,
+    val state: ModelInstallState = ModelInstallState.NOT_DOWNLOADED,
     val downloadedBytes: Long = 0L,
+    val completedFiles: Int = 0,
     val currentFile: String = "",
     val errorMessage: String? = null,
     val lastTestOutput: String? = null
@@ -39,17 +44,19 @@ data class ModelRuntimeStatus(
 }
 
 /**
- * Resumable HTTP Range downloader with SHA-256 verification and atomic install in app private filesDir.
- * Supports Download, Pause, Resume, Cancel, Verify, Install, Test, and Delete per model.
+ * Resumable HTTP Range downloader with SHA-256 verification, pre-download storage checks,
+ * per-model concurrency lock, atomic `.part` promotion, and strict 8-state lifecycle tracking.
  */
 class ResumableModelDownloader(private val context: Context) {
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
         .followRedirects(true)
+        .followSslRedirects(true)
         .build()
 
+    private val modelMutexes: Map<ModelId, Mutex> = ModelId.entries.associateWith { Mutex() }
     private val pauseFlags = mutableMapOf<ModelId, Boolean>()
     private val cancelFlags = mutableMapOf<ModelId, Boolean>()
 
@@ -65,120 +72,254 @@ class ResumableModelDownloader(private val context: Context) {
         ModelManifest.allModels.forEach { spec ->
             val root = modelRootDir(spec.id)
             var downloaded = 0L
+            var completedCount = 0
             var allComplete = true
             for (artifact in spec.files) {
                 val target = File(root, artifact.relativePath)
                 val part = File(root, "${artifact.relativePath}.part")
                 when {
-                    target.exists() && target.length() == artifact.sizeBytes -> downloaded += target.length()
+                    target.exists() && target.length() == artifact.sizeBytes -> {
+                        downloaded += target.length()
+                        completedCount++
+                    }
                     part.exists() -> {
-                        downloaded += part.length()
+                        downloaded += part.length().coerceAtMost(artifact.sizeBytes)
                         allComplete = false
                     }
                     else -> allComplete = false
                 }
             }
+            val expectedFingerprint = ModelManifest.manifestFingerprint(spec)
+            val markerFile = File(root, ".verified_tested")
+            val markerMatches = markerFile.exists() && runCatching {
+                markerFile.readText().startsWith(expectedFingerprint)
+            }.getOrDefault(false)
+
             val nextState = when {
-                allComplete && File(root, ".verified_tested").exists() -> ModelInstallState.READY
-                allComplete -> ModelInstallState.INSTALLED
-                downloaded > 0L -> ModelInstallState.PAUSED
-                else -> ModelInstallState.NOT_INSTALLED
+                allComplete && markerMatches -> ModelInstallState.READY
+                allComplete -> ModelInstallState.INSTALLING
+                else -> ModelInstallState.NOT_DOWNLOADED
             }
             updateStatus(spec.id) {
-                it.copy(state = nextState, downloadedBytes = downloaded, errorMessage = null)
+                it.copy(
+                    state = nextState,
+                    downloadedBytes = downloaded,
+                    completedFiles = completedCount,
+                    errorMessage = null
+                )
             }
+            Log.i(
+                TAG,
+                "Disk check [${spec.displayName}]: state=$nextState, files=$completedCount/${spec.files.size}, " +
+                    "bytes=$downloaded/${spec.totalBytes}"
+            )
         }
     }
 
-    suspend fun downloadAndVerifyModel(modelId: ModelId): Result<Unit> = withContext(Dispatchers.IO) {
-        val spec = ModelManifest.byId(modelId)
-        val root = modelRootDir(modelId)
-        pauseFlags[modelId] = false
-        cancelFlags[modelId] = false
-
-        try {
-            updateStatus(modelId) { it.copy(state = ModelInstallState.DOWNLOADING, errorMessage = null) }
-
+    fun checkStorageForTargets(targets: List<ModelId>): Result<Long> {
+        val safetyMarginBytes = 256L * 1024L * 1024L
+        var remainingBytesNeeded = 0L
+        for (id in targets) {
+            val spec = ModelManifest.byId(id)
+            val root = modelRootDir(id)
             for (artifact in spec.files) {
-                if (cancelFlags[modelId] == true) throw CancellationException("Cancelled by user")
-                if (pauseFlags[modelId] == true) {
-                    updateStatus(modelId) { it.copy(state = ModelInstallState.PAUSED) }
-                    return@withContext Result.failure(IllegalStateException("Paused"))
+                val target = File(root, artifact.relativePath)
+                if (target.exists() && target.length() == artifact.sizeBytes) continue
+                val part = File(root, "${artifact.relativePath}.part")
+                val already = if (part.exists()) part.length().coerceAtMost(artifact.sizeBytes) else 0L
+                remainingBytesNeeded += (artifact.sizeBytes - already).coerceAtLeast(0L)
+            }
+        }
+        val statFs = StatFs(context.filesDir.absolutePath)
+        val availableBytes = statFs.availableBlocksLong * statFs.blockSizeLong
+        val requiredWithMargin = remainingBytesNeeded + safetyMarginBytes
+        if (availableBytes < requiredWithMargin) {
+            val availMb = availableBytes / (1024L * 1024L)
+            val reqMb = requiredWithMargin / (1024L * 1024L)
+            return Result.failure(
+                IllegalStateException(
+                    "Insufficient storage space: ${availMb} MB available, requires at least ${reqMb} MB " +
+                        "(including 256 MB safety headroom)."
+                )
+            )
+        }
+        return Result.success(remainingBytesNeeded)
+    }
+
+    /**
+     * Downloads, verifies SHA-256 + byte sizes, and atomically installs all files for a single model.
+     * Uses per-model mutex to prevent duplicate concurrent downloads or simultaneous writes.
+     * Never deletes intact valid files when another file or network fails.
+     */
+    suspend fun downloadVerifyAndInstallModel(modelId: ModelId): Result<Unit> = withContext(Dispatchers.IO) {
+        val lock = modelMutexes.getValue(modelId)
+        if (lock.isLocked) {
+            return@withContext Result.failure(IllegalStateException("Download already in progress for ${modelId.name}"))
+        }
+        lock.withLock {
+            val spec = ModelManifest.byId(modelId)
+            val root = modelRootDir(modelId)
+            pauseFlags[modelId] = false
+            cancelFlags[modelId] = false
+
+            try {
+                checkStorageForTargets(listOf(modelId)).getOrThrow()
+
+                updateStatus(modelId) {
+                    it.copy(
+                        state = ModelInstallState.DOWNLOADING,
+                        errorMessage = null,
+                        completedFiles = countCompletedFiles(spec, root),
+                        downloadedBytes = computeCurrentDiskBytes(spec, root)
+                    )
                 }
 
-                val targetFile = File(root, artifact.relativePath)
-                targetFile.parentFile?.mkdirs()
-                if (targetFile.exists() && targetFile.length() == artifact.sizeBytes) {
-                    continue
-                }
-
-                val partFile = File(root, "${artifact.relativePath}.part")
-                partFile.parentFile?.mkdirs()
-                val existingBytes = if (partFile.exists()) partFile.length() else 0L
-
-                val requestBuilder = Request.Builder().url(artifact.downloadUrl)
-                if (existingBytes in 1 until artifact.sizeBytes) {
-                    requestBuilder.addHeader("Range", "bytes=$existingBytes-")
-                }
-
-                client.newCall(requestBuilder.build()).execute().use { response ->
-                    if (!response.isSuccessful && response.code != 206) {
-                        error("HTTP ${response.code} for ${artifact.relativePath}")
+                for ((index, artifact) in spec.files.withIndex()) {
+                    if (cancelFlags[modelId] == true) throw CancellationException("Cancelled by user")
+                    if (pauseFlags[modelId] == true) {
+                        updateStatus(modelId) { it.copy(state = ModelInstallState.NOT_DOWNLOADED) }
+                        return@withLock Result.failure(IllegalStateException("Download paused by user"))
                     }
-                    val body = response.body ?: error("Empty response body for ${artifact.relativePath}")
-                    val appendMode = response.code == 206 && existingBytes > 0L
-                    var writtenForFile = if (appendMode) existingBytes else 0L
 
-                    RandomAccessFile(partFile, "rw").use { raf ->
-                        if (appendMode) {
-                            raf.seek(existingBytes)
-                        } else {
-                            raf.setLength(0L)
+                    val targetFile = File(root, artifact.relativePath)
+                    targetFile.parentFile?.mkdirs()
+                    if (targetFile.exists() && targetFile.length() == artifact.sizeBytes) {
+                        continue
+                    }
+                    if (targetFile.exists() && targetFile.length() != artifact.sizeBytes) {
+                        Log.w(TAG, "Removing incomplete target ${artifact.relativePath} (${targetFile.length()} != ${artifact.sizeBytes})")
+                        targetFile.delete()
+                    }
+
+                    val partFile = File(root, "${artifact.relativePath}.part")
+                    partFile.parentFile?.mkdirs()
+
+                    var existingBytes = if (partFile.exists()) partFile.length() else 0L
+                    if (existingBytes > artifact.sizeBytes) {
+                        Log.w(TAG, "Truncating oversized .part ${artifact.relativePath} ($existingBytes > ${artifact.sizeBytes})")
+                        partFile.delete()
+                        existingBytes = 0L
+                    }
+
+                    // Recover cleanly if .part finished downloading right before rename
+                    if (existingBytes < artifact.sizeBytes) {
+                        val requestBuilder = Request.Builder().url(artifact.downloadUrl)
+                        if (existingBytes in 1 until artifact.sizeBytes) {
+                            requestBuilder.addHeader("Range", "bytes=$existingBytes-")
                         }
-                        val buffer = ByteArray(64 * 1024)
-                        body.byteStream().use { input ->
-                            while (true) {
-                                if (cancelFlags[modelId] == true) throw CancellationException("Cancelled")
-                                if (pauseFlags[modelId] == true) {
-                                    updateStatus(modelId) { it.copy(state = ModelInstallState.PAUSED) }
-                                    return@withContext Result.failure(IllegalStateException("Paused"))
+
+                        client.newCall(requestBuilder.build()).execute().use { response ->
+                            if (!response.isSuccessful && response.code != 206) {
+                                error("HTTP ${response.code} downloading ${artifact.relativePath}")
+                            }
+                            val body = response.body ?: error("Empty HTTP body for ${artifact.relativePath}")
+                            val appendMode = response.code == 206 && existingBytes > 0L
+                            var lastUiEmitMs = System.currentTimeMillis()
+                            var bytesSinceUiEmit = 0L
+
+                            RandomAccessFile(partFile, "rw").use { raf ->
+                                if (appendMode) {
+                                    raf.seek(existingBytes)
+                                } else {
+                                    raf.setLength(0L)
                                 }
-                                val read = input.read(buffer)
-                                if (read == -1) break
-                                raf.write(buffer, 0, read)
-                                writtenForFile += read
-                                val totalNow = computeCurrentDiskBytes(spec, root)
-                                updateStatus(modelId) {
-                                    it.copy(
-                                        state = ModelInstallState.DOWNLOADING,
-                                        downloadedBytes = totalNow,
-                                        currentFile = artifact.relativePath
-                                    )
+                                val buffer = ByteArray(64 * 1024)
+                                body.byteStream().use { input ->
+                                    while (true) {
+                                        if (cancelFlags[modelId] == true) throw CancellationException("Cancelled")
+                                        if (pauseFlags[modelId] == true) {
+                                            updateStatus(modelId) { it.copy(state = ModelInstallState.NOT_DOWNLOADED) }
+                                            return@withLock Result.failure(IllegalStateException("Paused"))
+                                        }
+                                        val read = input.read(buffer)
+                                        if (read == -1) break
+                                        raf.write(buffer, 0, read)
+                                        bytesSinceUiEmit += read
+                                        val now = System.currentTimeMillis()
+                                        if (bytesSinceUiEmit >= 262_144L || now - lastUiEmitMs >= 150L) {
+                                            bytesSinceUiEmit = 0L
+                                            lastUiEmitMs = now
+                                            val totalNow = computeCurrentDiskBytes(spec, root)
+                                            updateStatus(modelId) {
+                                                it.copy(
+                                                    state = ModelInstallState.DOWNLOADING,
+                                                    downloadedBytes = totalNow,
+                                                    completedFiles = index,
+                                                    currentFile = artifact.relativePath
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
+
+                    if (partFile.length() != artifact.sizeBytes) {
+                        error(
+                            "Incomplete download for ${artifact.relativePath}: " +
+                                "got ${partFile.length()} bytes, expected ${artifact.sizeBytes}"
+                        )
+                    }
+
+                    updateStatus(modelId) {
+                        it.copy(
+                            state = ModelInstallState.VERIFYING,
+                            downloadedBytes = computeCurrentDiskBytes(spec, root),
+                            currentFile = artifact.relativePath
+                        )
+                    }
+
+                    val partSha = sha256(partFile)
+                    if (!partSha.equals(artifact.sha256, ignoreCase = true)) {
+                        partFile.delete()
+                        error(
+                            "SHA-256 mismatch for ${artifact.relativePath}: " +
+                                "got $partSha, expected ${artifact.sha256}"
+                        )
+                    }
+
+                    updateStatus(modelId) {
+                        it.copy(state = ModelInstallState.INSTALLING, currentFile = artifact.relativePath)
+                    }
+                    if (!partFile.renameTo(targetFile)) {
+                        partFile.copyTo(targetFile, overwrite = true)
+                        partFile.delete()
+                    }
                 }
 
-                if (!partFile.renameTo(targetFile)) {
-                    partFile.copyTo(targetFile, overwrite = true)
-                    partFile.delete()
+                verifyModelFiles(modelId).getOrThrow()
+                updateStatus(modelId) {
+                    it.copy(
+                        state = ModelInstallState.INSTALLING,
+                        downloadedBytes = spec.totalBytes,
+                        completedFiles = spec.files.size,
+                        currentFile = ""
+                    )
                 }
+                Log.i(
+                    TAG,
+                    "Model verified & installed [${spec.displayName}]: " +
+                        "${spec.files.size}/${spec.files.size} files, ${spec.totalBytes} bytes"
+                )
+                Result.success(Unit)
+            } catch (ce: CancellationException) {
+                if (cancelFlags[modelId] == true) {
+                    deleteModel(modelId)
+                }
+                Result.failure(ce)
+            } catch (t: Throwable) {
+                Log.e(TAG, "Model download/verify failed [${spec.displayName}]: ${t.message}", t)
+                updateStatus(modelId) {
+                    it.copy(
+                        state = ModelInstallState.FAILED,
+                        downloadedBytes = computeCurrentDiskBytes(spec, root),
+                        completedFiles = countCompletedFiles(spec, root),
+                        errorMessage = t.message ?: "Download or verification failed"
+                    )
+                }
+                Result.failure(t)
             }
-
-            verifyModelFiles(modelId).getOrThrow()
-            updateStatus(modelId) { it.copy(state = ModelInstallState.INSTALLED, currentFile = "") }
-            Result.success(Unit)
-        } catch (ce: CancellationException) {
-            if (cancelFlags[modelId] == true) {
-                deleteModel(modelId)
-            }
-            Result.failure(ce)
-        } catch (t: Throwable) {
-            updateStatus(modelId) {
-                it.copy(state = ModelInstallState.FAILED, errorMessage = t.message ?: "Download failed")
-            }
-            Result.failure(t)
         }
     }
 
@@ -187,25 +328,39 @@ class ResumableModelDownloader(private val context: Context) {
         val root = modelRootDir(modelId)
         updateStatus(modelId) { it.copy(state = ModelInstallState.VERIFYING, errorMessage = null) }
         try {
+            var verifiedCount = 0
             for (artifact in spec.files) {
                 val file = File(root, artifact.relativePath)
-                if (!file.exists()) error("Missing file: ${artifact.relativePath}")
+                if (!file.exists()) error("Missing required file: ${artifact.relativePath}")
                 if (file.length() != artifact.sizeBytes) {
-                    error("Size mismatch for ${artifact.relativePath}: got ${file.length()}, expected ${artifact.sizeBytes}")
+                    file.delete()
+                    error(
+                        "Size mismatch for ${artifact.relativePath}: " +
+                            "got ${file.length()}, expected ${artifact.sizeBytes}"
+                    )
                 }
                 val digest = sha256(file)
                 if (!digest.equals(artifact.sha256, ignoreCase = true)) {
                     file.delete()
                     error("SHA-256 verification failed for ${artifact.relativePath}")
                 }
+                verifiedCount++
             }
             updateStatus(modelId) {
-                it.copy(state = ModelInstallState.INSTALLED, downloadedBytes = spec.totalBytes)
+                it.copy(
+                    state = ModelInstallState.INSTALLING,
+                    downloadedBytes = spec.totalBytes,
+                    completedFiles = verifiedCount
+                )
             }
             Result.success(Unit)
         } catch (t: Throwable) {
             updateStatus(modelId) {
-                it.copy(state = ModelInstallState.FAILED, errorMessage = t.message)
+                it.copy(
+                    state = ModelInstallState.FAILED,
+                    completedFiles = countCompletedFiles(spec, root),
+                    errorMessage = t.message
+                )
             }
             Result.failure(t)
         }
@@ -219,38 +374,74 @@ class ResumableModelDownloader(private val context: Context) {
         cancelFlags[modelId] = true
     }
 
-    fun markTesting(modelId: ModelId) {
-        updateStatus(modelId) { it.copy(state = ModelInstallState.TESTING, errorMessage = null) }
+    fun markInitializing(modelId: ModelId) {
+        updateStatus(modelId) {
+            it.copy(state = ModelInstallState.INITIALIZING, errorMessage = null, currentFile = "")
+        }
+    }
+
+    fun markRunningInferenceTest(modelId: ModelId) {
+        updateStatus(modelId) {
+            it.copy(state = ModelInstallState.RUNNING_INFERENCE_TEST, errorMessage = null, currentFile = "")
+        }
     }
 
     fun markTestPassed(modelId: ModelId, output: String) {
-        File(modelRootDir(modelId), ".verified_tested").writeText(output)
+        val spec = ModelManifest.byId(modelId)
+        val markerPayload = "${ModelManifest.manifestFingerprint(spec)}\n$output"
+        File(modelRootDir(modelId), ".verified_tested").writeText(markerPayload)
         updateStatus(modelId) {
-            it.copy(state = ModelInstallState.READY, lastTestOutput = output, errorMessage = null)
+            it.copy(
+                state = ModelInstallState.READY,
+                downloadedBytes = spec.totalBytes,
+                completedFiles = spec.files.size,
+                lastTestOutput = output,
+                errorMessage = null
+            )
         }
+        Log.i(TAG, "Model READY [${spec.displayName}]: $output")
     }
 
     fun markTestFailed(modelId: ModelId, error: String) {
         File(modelRootDir(modelId), ".verified_tested").delete()
+        val spec = ModelManifest.byId(modelId)
+        val root = modelRootDir(modelId)
         updateStatus(modelId) {
-            it.copy(state = ModelInstallState.FAILED, errorMessage = error)
+            it.copy(
+                state = ModelInstallState.FAILED,
+                downloadedBytes = computeCurrentDiskBytes(spec, root),
+                completedFiles = countCompletedFiles(spec, root),
+                errorMessage = error
+            )
         }
+        Log.e(TAG, "Model FAILED [${spec.displayName}]: $error")
     }
 
     fun deleteModel(modelId: ModelId) {
         modelRootDir(modelId).deleteRecursively()
         updateStatus(modelId) {
-            ModelRuntimeStatus(spec = it.spec, state = ModelInstallState.NOT_INSTALLED, downloadedBytes = 0L)
+            ModelRuntimeStatus(
+                spec = it.spec,
+                state = ModelInstallState.NOT_DOWNLOADED,
+                downloadedBytes = 0L,
+                completedFiles = 0
+            )
         }
     }
+
+    private fun countCompletedFiles(spec: ModelSpec, root: File): Int =
+        spec.files.count { a ->
+            val f = File(root, a.relativePath)
+            f.exists() && f.length() == a.sizeBytes
+        }
 
     private fun computeCurrentDiskBytes(spec: ModelSpec, root: File): Long {
         var total = 0L
         for (a in spec.files) {
             val f = File(root, a.relativePath)
             val p = File(root, "${a.relativePath}.part")
-            if (f.exists()) total += f.length()
-            else if (p.exists()) total += p.length()
+            if (f.exists()) total += f.length().coerceAtMost(a.sizeBytes)
+            else if (p.exists()) total += p.length().coerceAtMost(a.sizeBytes)
         }
         return total
     }
@@ -273,5 +464,9 @@ class ResumableModelDownloader(private val context: Context) {
             val current = map[modelId] ?: return@update map
             map + (modelId to transform(current))
         }
+    }
+
+    companion object {
+        private const val TAG = "ArtixDownloader"
     }
 }

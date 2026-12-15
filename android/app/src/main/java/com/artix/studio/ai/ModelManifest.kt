@@ -55,16 +55,46 @@ object ModelManifest {
                 sha256 = "e3fd81130e30715580cf148398e48e2925b6219bff75e17d2a77add35a363f65"
             ),
             ModelArtifactFile(
+                relativePath = "config.json",
+                downloadUrl = "https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct/resolve/d039ab0d4b9311b617e8ffec1d06c8464364aeb3/config.json",
+                sizeBytes = 7_353L,
+                sha256 = "b70fb4bfde88df9eeebc9d8ff523733b8bf70d6c9b06c610325960e06ae9db52"
+            ),
+            ModelArtifactFile(
+                relativePath = "preprocessor_config.json",
+                downloadUrl = "https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct/resolve/d039ab0d4b9311b617e8ffec1d06c8464364aeb3/preprocessor_config.json",
+                sizeBytes = 486L,
+                sha256 = "6cb6e36d6fcb88ca1502c4a26750715dc3e7dedddc9a8f17b27d8d167d1457e7"
+            ),
+            ModelArtifactFile(
+                relativePath = "processor_config.json",
+                downloadUrl = "https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct/resolve/d039ab0d4b9311b617e8ffec1d06c8464364aeb3/processor_config.json",
+                sizeBytes = 68L,
+                sha256 = "e7bff42da73ae9eec9042ef20e066e11f1ee20f025358ff79131e3c0fb549b46"
+            ),
+            ModelArtifactFile(
                 relativePath = "tokenizer.json",
                 downloadUrl = "https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct/resolve/d039ab0d4b9311b617e8ffec1d06c8464364aeb3/tokenizer.json",
                 sizeBytes = 3_548_256L,
                 sha256 = "5ece781dc8d2b2f3e2f289ca0ae50b17cfc27dd27bfe7971bb8241e0b964331a"
             ),
             ModelArtifactFile(
-                relativePath = "config.json",
-                downloadUrl = "https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct/resolve/d039ab0d4b9311b617e8ffec1d06c8464364aeb3/config.json",
-                sizeBytes = 7_353L,
-                sha256 = "b70fb4bfde88df9eeebc9d8ff523733b8bf70d6c9b06c610325960e06ae9db52"
+                relativePath = "tokenizer_config.json",
+                downloadUrl = "https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct/resolve/d039ab0d4b9311b617e8ffec1d06c8464364aeb3/tokenizer_config.json",
+                sizeBytes = 28_336L,
+                sha256 = "8a68fb58021bc3df79d70f3d5fa79d2e709083872be1f6965cc9bcd12f3ba66a"
+            ),
+            ModelArtifactFile(
+                relativePath = "special_tokens_map.json",
+                downloadUrl = "https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct/resolve/d039ab0d4b9311b617e8ffec1d06c8464364aeb3/special_tokens_map.json",
+                sizeBytes = 1_069L,
+                sha256 = "aa0ff906077086dfa9734a7f97f68c825877a48f9468807be65504495cdeef09"
+            ),
+            ModelArtifactFile(
+                relativePath = "generation_config.json",
+                downloadUrl = "https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct/resolve/d039ab0d4b9311b617e8ffec1d06c8464364aeb3/generation_config.json",
+                sizeBytes = 136L,
+                sha256 = "067a2a54e5f87162ecac6e0e911cc4665fc8f7f3324794ecbac0f76badb56636"
             )
         )
     )
@@ -96,6 +126,12 @@ object ModelManifest {
         runtime = "ONNX Runtime Mobile",
         minDeviceRamMb = 5500L,
         files = listOf(
+            ModelArtifactFile(
+                relativePath = "model_index.json",
+                downloadUrl = "https://huggingface.co/RanaLLC/tiny-sd-onnx-fp16/resolve/2ceee652906dc5382f069977672b3f2eb41e5ae6/model_index.json",
+                sizeBytes = 601L,
+                sha256 = "d3412b8eb1b9b5df8ac526067360a77f06c51d38a205f71bc253b77817a99234"
+            ),
             ModelArtifactFile(
                 relativePath = "text_encoder/model.onnx",
                 downloadUrl = "https://huggingface.co/RanaLLC/tiny-sd-onnx-fp16/resolve/2ceee652906dc5382f069977672b3f2eb41e5ae6/text_encoder/model.onnx",
@@ -133,6 +169,18 @@ object ModelManifest {
                 sha256 = "9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a"
             ),
             ModelArtifactFile(
+                relativePath = "tokenizer/tokenizer_config.json",
+                downloadUrl = "https://huggingface.co/RanaLLC/tiny-sd-onnx-fp16/resolve/2ceee652906dc5382f069977672b3f2eb41e5ae6/tokenizer/tokenizer_config.json",
+                sizeBytes = 734L,
+                sha256 = "ef26e72cbecdce464701ab0fc60394601091b2df69d35209a9bbb9e9c9461bd2"
+            ),
+            ModelArtifactFile(
+                relativePath = "tokenizer/special_tokens_map.json",
+                downloadUrl = "https://huggingface.co/RanaLLC/tiny-sd-onnx-fp16/resolve/2ceee652906dc5382f069977672b3f2eb41e5ae6/tokenizer/special_tokens_map.json",
+                sizeBytes = 472L,
+                sha256 = "c4864a9376a8401918425bed71fc14fc0e81f9b59ec45c1cf96cccb2df508eac"
+            ),
+            ModelArtifactFile(
                 relativePath = "scheduler/scheduler_config.json",
                 downloadUrl = "https://huggingface.co/RanaLLC/tiny-sd-onnx-fp16/resolve/2ceee652906dc5382f069977672b3f2eb41e5ae6/scheduler/scheduler_config.json",
                 sizeBytes = 911L,
@@ -144,4 +192,7 @@ object ModelManifest {
     val allModels: List<ModelSpec> = listOf(smolVlm, qwen3, tinySd)
 
     fun byId(id: ModelId): ModelSpec = allModels.first { it.id == id }
+
+    fun manifestFingerprint(spec: ModelSpec): String =
+        spec.files.joinToString("|") { "${it.relativePath}:${it.sizeBytes}:${it.sha256.take(12)}" }
 }

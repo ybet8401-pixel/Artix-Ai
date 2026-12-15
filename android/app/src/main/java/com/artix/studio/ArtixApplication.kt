@@ -46,7 +46,8 @@ class ArtixApplication : Application() {
             modelFile = java.io.File(
                 downloader.modelRootDir(com.artix.studio.ai.ModelId.QWEN3_0_6B_INT4),
                 com.artix.studio.ai.ModelManifest.qwen3.files.first().relativePath
-            )
+            ),
+            cacheDir = cacheDir
         )
         tinySdEngine = TinySdImageEngine(
             modelDir = downloader.modelRootDir(com.artix.studio.ai.ModelId.TINY_SD_FP16)

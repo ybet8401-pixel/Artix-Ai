@@ -4,12 +4,14 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.artix.studio.ArtixApplication
 import com.artix.studio.ai.DeviceCapabilities
 import com.artix.studio.ai.ModelId
 import com.artix.studio.ai.ModelInstallState
+import com.artix.studio.ai.ModelManifest
 import com.artix.studio.ai.ModelRuntimeStatus
 import com.artix.studio.ai.OperatingMode
 import com.artix.studio.data.UserSettings
@@ -112,16 +114,36 @@ class ArtixViewModel(application: Application) : AndroidViewModel(application) {
         return vlmReady && qwenReady && diffusionReady
     }
 
+    /**
+     * Strict two-phase setup flow:
+     * Phase 1: Download, verify SHA-256, and install ALL files of ALL required models first.
+     *          Never shows 100% and never triggers inference tests until Phase 1 succeeds completely.
+     * Phase 2: Sequentially initialize runtime and execute real inference tests per model.
+     */
     fun startSingleButtonDownloadFlow() {
-        if (_downloadFlow.value.isRunning) return
-        downloadJob?.cancel()
+        if (_downloadFlow.value.isRunning || downloadJob?.isActive == true) return
         downloadJob = viewModelScope.launch {
             val targets = buildList {
                 add(ModelId.SMOL_VLM_256M)
                 add(ModelId.QWEN3_0_6B_INT4)
                 if (capabilities.canRunLocalImageGeneration) add(ModelId.TINY_SD_FP16)
             }
-            val totalRequiredBytes = targets.sumOf { com.artix.studio.ai.ModelManifest.byId(it).totalBytes }
+            val totalRequiredBytes = targets.sumOf { ModelManifest.byId(it).totalBytes }
+
+            val storageCheck = app.downloader.checkStorageForTargets(targets)
+            if (storageCheck.isFailure) {
+                val msg = storageCheck.exceptionOrNull()?.message ?: "Insufficient storage space"
+                _downloadFlow.value = DownloadFlowState(
+                    isRunning = false,
+                    activeModelName = "Storage Check Failed",
+                    phaseLabel = "FAILED",
+                    downloadedBytes = 0L,
+                    totalBytes = totalRequiredBytes,
+                    progress = 0f,
+                    errorMessage = msg
+                )
+                return@launch
+            }
 
             val monitorJob = launch {
                 modelStatuses.collect { map ->
@@ -131,14 +153,34 @@ class ArtixViewModel(application: Application) : AndroidViewModel(application) {
                         .firstOrNull {
                             it.state == ModelInstallState.DOWNLOADING ||
                                 it.state == ModelInstallState.VERIFYING ||
-                                it.state == ModelInstallState.TESTING
+                                it.state == ModelInstallState.INSTALLING ||
+                                it.state == ModelInstallState.INITIALIZING ||
+                                it.state == ModelInstallState.RUNNING_INFERENCE_TEST
                         }
                     if (active != null) {
                         val phase = when (active.state) {
-                            ModelInstallState.DOWNLOADING -> "Downloading"
-                            ModelInstallState.VERIFYING -> "Verifying SHA-256"
-                            ModelInstallState.TESTING -> "Running inference test"
+                            ModelInstallState.DOWNLOADING -> "Downloading (${active.completedFiles}/${active.spec.files.size} files)"
+                            ModelInstallState.VERIFYING -> "Verifying SHA-256 (${active.currentFile})"
+                            ModelInstallState.INSTALLING -> "Installing files"
+                            ModelInstallState.INITIALIZING -> "Initializing runtime"
+                            ModelInstallState.RUNNING_INFERENCE_TEST -> "Running real inference test"
                             else -> "Preparing"
+                        }
+                        val allInstalled = targets.all { id ->
+                            val st = map[id]?.state
+                            st == ModelInstallState.INSTALLING ||
+                                st == ModelInstallState.INITIALIZING ||
+                                st == ModelInstallState.RUNNING_INFERENCE_TEST ||
+                                st == ModelInstallState.READY
+                        }
+                        // Never report 100% until all files are downloaded, verified, AND tested READY
+                        val rawByteProgress = if (totalRequiredBytes > 0L) {
+                            (currentDownloaded.toFloat() / totalRequiredBytes).coerceIn(0f, 1f)
+                        } else 0f
+                        val displayProgress = when {
+                            targets.all { id -> map[id]?.state == ModelInstallState.READY } -> 1f
+                            allInstalled -> 0.90f + 0.08f * (targets.count { id -> map[id]?.state == ModelInstallState.READY }.toFloat() / targets.size)
+                            else -> (rawByteProgress * 0.88f).coerceAtMost(0.88f)
                         }
                         _downloadFlow.value = DownloadFlowState(
                             isRunning = true,
@@ -146,9 +188,7 @@ class ArtixViewModel(application: Application) : AndroidViewModel(application) {
                             phaseLabel = phase,
                             downloadedBytes = currentDownloaded,
                             totalBytes = totalRequiredBytes,
-                            progress = if (totalRequiredBytes > 0L) {
-                                (currentDownloaded.toFloat() / totalRequiredBytes).coerceIn(0f, 1f)
-                            } else 0f,
+                            progress = displayProgress,
                             errorMessage = null
                         )
                     }
@@ -156,22 +196,38 @@ class ArtixViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             try {
+                // PHASE 1: Download, verify, and install ALL required models before ANY inference test
                 for (id in targets) {
                     val st = modelStatuses.value[id]?.state
                     if (st == ModelInstallState.READY) continue
-
-                    if (st != ModelInstallState.INSTALLED) {
-                        val dlRes = app.downloader.downloadAndVerifyModel(id)
-                        if (dlRes.isFailure) {
-                            throw IllegalStateException(
-                                dlRes.exceptionOrNull()?.message ?: "Download failed for ${id.name}"
-                            )
-                        }
+                    if (st == ModelInstallState.INSTALLING) {
+                        val verifyExisting = app.downloader.verifyModelFiles(id)
+                        if (verifyExisting.isSuccess) continue
                     }
+                    val dlRes = app.downloader.downloadVerifyAndInstallModel(id)
+                    if (dlRes.isFailure) {
+                        throw IllegalStateException(
+                            dlRes.exceptionOrNull()?.message ?: "Download failed for ${id.name}"
+                        )
+                    }
+                }
 
-                    app.downloader.markTesting(id)
+                // Confirm every file of every target is present and verified before Phase 2
+                for (id in targets) {
+                    val st = modelStatuses.value[id]?.state
+                    if (st != ModelInstallState.READY && st != ModelInstallState.INSTALLING) {
+                        app.downloader.verifyModelFiles(id).getOrThrow()
+                    }
+                }
+
+                // PHASE 2: Sequential runtime initialization + real inference verification per model
+                for (id in targets) {
+                    if (modelStatuses.value[id]?.state == ModelInstallState.READY) continue
+
+                    app.downloader.markInitializing(id)
                     val testRes = runCatching {
                         app.lifecycleManager.withEngine(id) {
+                            app.downloader.markRunningInferenceTest(id)
                             when (id) {
                                 ModelId.SMOL_VLM_256M -> app.smolVlmEngine.runSelfTest().getOrThrow()
                                 ModelId.QWEN3_0_6B_INT4 -> app.qwenEngine.runSelfTest().getOrThrow()
@@ -183,18 +239,21 @@ class ArtixViewModel(application: Application) : AndroidViewModel(application) {
                     testRes.onSuccess { msg ->
                         app.downloader.markTestPassed(id, msg)
                     }.onFailure { err ->
-                        val msg = err.message ?: "Inference self-test failed for ${id.name}"
+                        val msg = err.message ?: "Inference test failed for ${id.name}"
                         app.downloader.markTestFailed(id, msg)
-                        throw IllegalStateException(msg)
+                        throw IllegalStateException("${ModelManifest.byId(id).displayName}: $msg")
                     }
                 }
+
+                // Unload heavy engines after self-test so memory stays free until user creates a design
+                app.lifecycleManager.releaseAll()
 
                 if (allRequiredModelsReady(modelStatuses.value)) {
                     app.settingsDataStore.setOnboardingCompleted(true)
                     _downloadFlow.value = DownloadFlowState(
                         isRunning = false,
                         activeModelName = "All AI Models Ready",
-                        phaseLabel = "Verified & Tested",
+                        phaseLabel = "READY",
                         downloadedBytes = totalRequiredBytes,
                         totalBytes = totalRequiredBytes,
                         progress = 1f,
@@ -202,9 +261,10 @@ class ArtixViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             } catch (err: Throwable) {
+                Log.e(TAG, "Setup flow failed: ${err.message}", err)
                 _downloadFlow.value = _downloadFlow.value.copy(
                     isRunning = false,
-                    phaseLabel = "Failed",
+                    phaseLabel = "FAILED",
                     errorMessage = err.message ?: "Model setup failed"
                 )
             } finally {
@@ -218,18 +278,31 @@ class ArtixViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val savedPaths = uris.mapNotNull { uri ->
                 runCatching {
-                    val bmp = app.contentResolver.openInputStream(uri)?.use { stream ->
-                        BitmapFactory.decodeStream(stream)
-                    } ?: return@mapNotNull null
+                    val decoded = decodeSampledBitmapFromUri(uri, maxEdgePx = 2048) ?: return@mapNotNull null
                     val out = File(app.filesDir, "projects/ref_${System.currentTimeMillis()}_${uri.hashCode()}.png").apply {
                         parentFile?.mkdirs()
-                        FileOutputStream(this).use { bmp.compress(Bitmap.CompressFormat.PNG, 95, it) }
+                        FileOutputStream(this).use { decoded.compress(Bitmap.CompressFormat.PNG, 95, it) }
                     }
-                    bmp.recycle()
+                    decoded.recycle()
                     out.absolutePath
                 }.getOrNull()
             }
             _referencePaths.value = (_referencePaths.value + savedPaths).distinct().take(4)
+        }
+    }
+
+    private fun decodeSampledBitmapFromUri(uri: Uri, maxEdgePx: Int): Bitmap? {
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        app.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, boundsOpts)
+        }
+        var sampleSize = 1
+        while ((boundsOpts.outWidth / sampleSize) > maxEdgePx || (boundsOpts.outHeight / sampleSize) > maxEdgePx) {
+            sampleSize *= 2
+        }
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        return app.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, decodeOpts)
         }
     }
 
@@ -416,5 +489,9 @@ class ArtixViewModel(application: Application) : AndroidViewModel(application) {
             DesignExporter.exportToFile(doc, thumbFile, ExportFormat.PNG, 320, 320, false, 85)
             app.projectRepository.saveDocument(doc, thumbFile.absolutePath)
         }
+    }
+
+    companion object {
+        private const val TAG = "ArtixViewModel"
     }
 }

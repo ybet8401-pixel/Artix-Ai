@@ -1,5 +1,6 @@
 package com.artix.studio.ai
 
+import android.util.Log
 import com.artix.studio.data.schema.ActionCommand
 import com.artix.studio.data.schema.ActionType
 import com.artix.studio.data.schema.DesignDocument
@@ -23,7 +24,8 @@ import java.io.File
  * 2) Design prompt synthesis -> structured image generation prompt + typography plan.
  */
 class QwenPlannerEngine(
-    private val modelFile: File
+    private val modelFile: File,
+    private val cacheDir: File? = null
 ) : ManagedAiEngine {
 
     override val modelId: ModelId = ModelId.QWEN3_0_6B_INT4
@@ -35,20 +37,25 @@ class QwenPlannerEngine(
 
     override suspend fun load(): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            require(modelFile.exists()) { "Qwen3 LiteRT-LM file missing: ${modelFile.absolutePath}" }
+            require(modelFile.exists() && modelFile.length() > 0L) {
+                "Qwen3 LiteRT-LM file missing: ${modelFile.absolutePath}"
+            }
             val config = EngineConfig(
                 modelPath = modelFile.absolutePath,
-                backend = Backend.CPU()
+                backend = Backend.CPU(),
+                maxNumTokens = 1024,
+                cacheDir = cacheDir?.absolutePath
             )
             val created = Engine(config)
             created.initialize()
             engine = created
             isLoaded = true
+            Log.i(TAG, "LiteRT-LM initialized cleanly: ${modelFile.name} (${modelFile.length()} bytes)")
         }
     }
 
     override suspend fun unload() = withContext(Dispatchers.IO) {
-        engine?.close()
+        runCatching { engine?.close() }
         engine = null
         isLoaded = false
     }
@@ -70,7 +77,8 @@ class QwenPlannerEngine(
             }
             val output = extractMessageText(reply)
             require(output.isNotEmpty()) { "Empty LiteRT-LM inference response" }
-            output
+            Log.i(TAG, "Qwen3 self-test output length=${output.length}")
+            "Qwen3 LiteRT-LM verified (response chars=${output.length})"
         }
     }
 
@@ -171,5 +179,9 @@ class QwenPlannerEngine(
             }
             else -> ActionCommand(ActionType.UPDATE_LAYER, targetId, "professional_polish", "standard", "enhanced")
         }
+    }
+
+    companion object {
+        private const val TAG = "ArtixQwen3"
     }
 }

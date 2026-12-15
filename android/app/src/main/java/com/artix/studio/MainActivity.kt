@@ -75,6 +75,7 @@ class MainActivity : ComponentActivity() {
                                 OnboardingModelScreen(
                                     capabilities = viewModel.capabilities,
                                     downloadFlow = downloadFlow,
+                                    modelStatuses = statuses,
                                     onStartDownload = viewModel::startSingleButtonDownloadFlow
                                 )
                             }
