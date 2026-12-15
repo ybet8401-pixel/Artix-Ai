@@ -26,16 +26,18 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          accept-android-sdk-licenses: true
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1'
 
-      - name: Install Android SDK Platform, Build Tools, NDK, and CMake
+      - name: Verify Android SDK Environment
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0" \
-            "ndk;27.2.12479018" \
-            "cmake;3.22.1"
+          test -n "$ANDROID_HOME"
+          test -n "$ANDROID_SDK_ROOT"
+          test -d "$ANDROID_HOME/platforms/android-35"
+          test -d "$ANDROID_HOME/build-tools/35.0.0"
+          test -d "$ANDROID_HOME/ndk/27.2.12479018"
+          test -d "$ANDROID_HOME/cmake/3.22.1"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -48,11 +50,14 @@ jobs:
       - name: Resolve Gradle Dependencies
         run: ./gradlew :app:dependencies --configuration debugRuntimeClasspath --no-daemon
 
+      - name: Clean Build Directory
+        run: ./gradlew clean --no-daemon
+
       - name: Compile Kotlin Sources
         run: ./gradlew :app:compileDebugKotlin :app:compileDebugUnitTestKotlin --no-daemon --stacktrace
 
       - name: Run Unit Tests
-        run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+        run: ./gradlew test --no-daemon --stacktrace
 
       - name: Run Android Lint
         run: ./gradlew :app:lintDebug --no-daemon --stacktrace
@@ -69,11 +74,9 @@ jobs:
           test "$APK_COUNT" -eq 1
           ls -lh "$APK_PATH"
 
-          # Verify AndroidManifest & package name using aapt2
           "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$APK_PATH" | head -n 20
           "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$APK_PATH" | grep -q "name='com.artix.studio.debug'"
 
-          # Verify DEX and ARM64 native libraries, and ensure no model binaries are bundled
           unzip -l "$APK_PATH" | grep -q "classes.*\.dex"
           unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libartix_native.so"
           unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libonnxruntime.so"
