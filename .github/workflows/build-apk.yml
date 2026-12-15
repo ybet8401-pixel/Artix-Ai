@@ -53,6 +53,9 @@ jobs:
       - name: Clean Build Directory
         run: ./gradlew clean --no-daemon
 
+      - name: Run KSP Annotation Processing
+        run: ./gradlew :app:kspDebugKotlin --no-daemon --stacktrace
+
       - name: Compile Kotlin Sources
         run: ./gradlew :app:compileDebugKotlin :app:compileDebugUnitTestKotlin --no-daemon --stacktrace
 
