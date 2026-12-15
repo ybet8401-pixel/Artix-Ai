@@ -80,6 +80,7 @@ jobs:
           "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$APK_PATH" | head -n 20
           "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$APK_PATH" | grep -q "name='com.artix.studio.debug'"
 
+          unzip -t "$APK_PATH" > /dev/null
           unzip -l "$APK_PATH" | grep -q "classes.*\.dex"
           unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libartix_native.so"
           unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libonnxruntime.so"
@@ -94,6 +95,7 @@ jobs:
         with:
           name: artix-ai-debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
           retention-days: 30
 
       - name: Check Optional Release Signing Secrets

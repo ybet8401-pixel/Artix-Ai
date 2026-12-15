@@ -139,8 +139,11 @@ class SmolVlmVisionEngine(
                 ?: error("Native CHW normalization failed")
             visionBitmap.recycle()
 
-            val visionEmbeddingMean: Float
-            OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(chw), longArrayOf(1, 3, 384, 384)).use { pixelTensor ->
+            val visionEmbeddingMean: Float = OnnxTensor.createTensor(
+                ortEnv,
+                FloatBuffer.wrap(chw),
+                longArrayOf(1, 3, 384, 384)
+            ).use { pixelTensor ->
                 val inputs = buildVisionInputs(vSession, vSession.inputNames.first(), pixelTensor, ortEnv)
                 try {
                     vSession.run(inputs).use { result ->
@@ -149,7 +152,7 @@ class SmolVlmVisionEngine(
                         var acc = 0f
                         val count = minOf(fb.remaining(), 256)
                         for (i in 0 until count) acc += fb.get(i)
-                        visionEmbeddingMean = if (count > 0) acc / count else 0f
+                        if (count > 0) acc / count else 0f
                     }
                 } finally {
                     inputs.values.forEach { if (it !== pixelTensor) it.close() }

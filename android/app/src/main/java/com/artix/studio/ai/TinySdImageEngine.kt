@@ -111,19 +111,19 @@ class TinySdImageEngine(
             val uncondTokens = tokenizeClip("")
 
             // 1. Run text_encoder and release immediately
-            val promptEmbeddings: FloatArray
-            val uncondEmbeddings: FloatArray
-            ortEnv.createSession(File(modelDir, "text_encoder/model.onnx").absolutePath, opts).use { textSession ->
-                promptEmbeddings = runTextEncoder(ortEnv, textSession, condTokens)
-                uncondEmbeddings = runTextEncoder(ortEnv, textSession, uncondTokens)
+            val (promptEmbeddings, uncondEmbeddings) = ortEnv.createSession(
+                File(modelDir, "text_encoder/model.onnx").absolutePath,
+                opts
+            ).use { textSession ->
+                runTextEncoder(ortEnv, textSession, condTokens) to
+                    runTextEncoder(ortEnv, textSession, uncondTokens)
             }
             currentCoroutineContext().ensureActive()
 
             // 2. Initialize latents (Gaussian noise or Img2Img VAE Encoder)
             val rng = Random(seed)
             val latents = FloatArray(latentCount) { gaussian(rng) }
-            val startStep: Int
-            if (initImage != null) {
+            val startStep: Int = if (initImage != null) {
                 onProgress(0.15f, "Encoding reference image")
                 val resizedInit = Bitmap.createScaledBitmap(initImage, targetW, targetH, true)
                 val initChw = NativeImageBridge.nativeBitmapToNormalizedChw(resizedInit, true)
@@ -142,9 +142,9 @@ class TinySdImageEngine(
                         }
                     }
                 }
-                startStep = (steps * (1f - strength)).toInt().coerceIn(0, steps - 1)
+                (steps * (1f - strength)).toInt().coerceIn(0, steps - 1)
             } else {
-                startStep = 0
+                0
             }
 
             // 3. UNet iterative denoising
