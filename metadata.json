@@ -1,0 +1,6 @@
+{
+  "name": "ARTIX AI — Offline Android Design Studio",
+  "description": "Native Android Kotlin & Jetpack Compose offline AI design studio architecture, verified Hugging Face model registry, and interactive RTL document sandbox.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

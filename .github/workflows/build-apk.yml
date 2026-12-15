@@ -1,0 +1,130 @@
+name: Build ARTIX AI Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Platform, Build Tools, NDK, and CMake
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Verify Gradle Wrapper and Permissions
+        run: |
+          chmod +x gradlew
+          ./gradlew --version
+
+      - name: Resolve Gradle Dependencies
+        run: ./gradlew :app:dependencies --configuration debugRuntimeClasspath --no-daemon
+
+      - name: Compile Kotlin Sources
+        run: ./gradlew :app:compileDebugKotlin :app:compileDebugUnitTestKotlin --no-daemon --stacktrace
+
+      - name: Run Unit Tests
+        run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Run Android Lint
+        run: ./gradlew :app:lintDebug --no-daemon --stacktrace
+
+      - name: Build Debug APK
+        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Verify Debug APK Structure and Native Libraries
+        run: |
+          APK_PATH=$(find app/build/outputs/apk/debug -maxdepth 2 -name "*.apk" | head -n 1)
+          test -n "$APK_PATH"
+          test -s "$APK_PATH"
+          APK_COUNT=$(find app/build/outputs/apk/debug -maxdepth 2 -name "*.apk" | wc -l)
+          test "$APK_COUNT" -eq 1
+          ls -lh "$APK_PATH"
+
+          # Verify AndroidManifest & package name using aapt2
+          "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$APK_PATH" | head -n 20
+          "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$APK_PATH" | grep -q "name='com.artix.studio.debug'"
+
+          # Verify DEX and ARM64 native libraries, and ensure no model binaries are bundled
+          unzip -l "$APK_PATH" | grep -q "classes.*\.dex"
+          unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libartix_native.so"
+          unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libonnxruntime.so"
+          unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/liblitertlm_jni.so"
+          if unzip -l "$APK_PATH" | grep -qiE "\.(onnx|litertlm)$"; then
+            echo "ERROR: Large AI model weights must not be bundled inside APK"
+            exit 1
+          fi
+
+      - name: Upload ARTIX AI Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: artix-ai-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          retention-days: 30
+
+      - name: Check Optional Release Signing Secrets
+        id: signing_check
+        env:
+          KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          KEYSTORE_PW: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          KEY_PW: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PW" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PW" ]; then
+            echo "has_signing=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_signing=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Signed Release APK (When Signing Secrets Are Configured)
+        if: steps.signing_check.outputs.has_signing == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > /tmp/artix-release.jks
+          export SIGNING_KEYSTORE_FILE=/tmp/artix-release.jks
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace
+          rm -f /tmp/artix-release.jks
+          RELEASE_APK=$(find app/build/outputs/apk/release -maxdepth 2 -name "*.apk" | head -n 1)
+          test -n "$RELEASE_APK"
+          test -s "$RELEASE_APK"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$RELEASE_APK" | grep -q "name='com.artix.studio'"
+
+      - name: Upload ARTIX AI Release APK Artifact
+        if: steps.signing_check.outputs.has_signing == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: artix-ai-release-apk
+          path: android/app/build/outputs/apk/release/*.apk
+          retention-days: 30

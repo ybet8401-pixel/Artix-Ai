@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ARTIX AI</string>
+    <string name="welcome_title">ARTIX AI</string>
+    <string name="welcome_subtitle">استوديو التصميم الذكي المحلي بالكامل</string>
+    <string name="download_ai_models">Download AI Models</string>
+    <string name="create_new_design">Create New Design</string>
+    <string name="projects">Projects</string>
+    <string name="settings">Settings</string>
+    <string name="pause">إيقاف مؤقت</string>
+    <string name="resume">استئناف</string>
+    <string name="cancel">إلغاء</string>
+    <string name="verify">تحقق</string>
+    <string name="test">اختبار</string>
+    <string name="delete">حذف</string>
+    <string name="export">تصدير</string>
+</resources>
